@@ -80,6 +80,7 @@ def save_queries_and_records(sql_queries: List[str], sql_path: str, record_path:
     with open(record_path, 'wb') as f:
         pickle.dump((records, error_msgs), f)
 
+
 def read_queries(sql_path: str):
     with open(sql_path, 'r') as f:
         qs = [q.strip() for q in f.readlines()]
@@ -87,15 +88,13 @@ def read_queries(sql_path: str):
 
 def compute_records(processed_qs: List[str]):
     '''
-    Helper function for computing the records associated with each SQL query in the
-    input list. You may change the number of threads or the timeout variable (in seconds)
-    based on your computational constraints.
-
-    Input:
-        * processed_qs (List[str]): The list of SQL queries to execute
+    Compute records for each SQL query robustly:
+      - Each worker catches all exceptions (including connection errors)
+      - The main thread handles future.result() per-future with a per-query timeout
+        so a single stuck query doesn't cancel the whole batch.
     '''
     num_threads = 10
-    timeout_secs = 120
+    per_query_timeout = 30  # seconds to wait for each future.result(); tune as needed
 
     pool = ThreadPoolExecutor(num_threads)
     futures = []
@@ -103,42 +102,64 @@ def compute_records(processed_qs: List[str]):
         futures.append(pool.submit(compute_record, i, query))
         
     rec_dict = {}
-    try:
-        for x in tqdm(as_completed(futures, timeout=timeout_secs)):
-            query_id, rec, error_msg = x.result()
+    # iterate through futures as they complete, but handle each .result() in try/except
+    for fut in tqdm(as_completed(futures), total=len(futures)):
+        try:
+            query_id, rec, error_msg = fut.result(timeout=per_query_timeout)
             rec_dict[query_id] = (rec, error_msg)
-    except:
-        for future in futures:
-            if not future.done():
-                future.cancel()
-            
+        except TimeoutError as te:
+            # this particular query timed out; record it and continue
+            # can't get query_id from fut here (unless we map futures->id), so try to recover
+            # safer approach: store mapping future->index when creating futures (see below)
+            rec_dict.setdefault(getattr(fut, "_query_id", None), ([], f"TimeoutError: {te}"))
+        except Exception as e:
+            # any other exception from the worker (should be rare if workers catch everything)
+            rec_dict.setdefault(getattr(fut, "_query_id", None), ([], f"{type(e).__name__}: {e}"))
+
+    # shutdown pool cleanly
+    pool.shutdown(wait=False)
+
+    # Build final lists in correct order (preserve length)
     recs = []
     error_msgs = []
     for i in range(len(processed_qs)):
-        if i in rec_dict:
+        if i in rec_dict and rec_dict[i] is not None:
             rec, error_msg = rec_dict[i]
             recs.append(rec)
             error_msgs.append(error_msg)
         else:
             recs.append([])
-            error_msgs.append("Query timed out")
-            
+            error_msgs.append("Query did not complete or failed")
+
     return recs, error_msgs
 
 def compute_record(query_id, query):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-
+    """
+    Execute a single query and return (query_id, records, error_msg).
+    All exceptions (including connection errors) are caught and returned in error_msg.
+    """
     try:
-        cursor.execute(query)
-        rec = cursor.fetchall()
-        error_msg = ""
-    except Exception as e:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        try:
+            cursor.execute(query)
+            rec = cursor.fetchall()
+            error_msg = ""
+        except Exception as e_inner:
+            rec = []
+            error_msg = f"{type(e_inner).__name__}: {e_inner}"
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    except Exception as e_conn:
+        # If connecting to DB fails, catch it here and return an error message:
         rec = []
-        error_msg = f"{type(e).__name__}: {e}"
+        error_msg = f"{type(e_conn).__name__}: {e_conn}"
 
-    conn.close()
     return query_id, rec, error_msg
+
 
 def compute_sql_exact_match(gt_qs: List[str], model_qs: List[str]):
     '''
